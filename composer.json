@@ -26,13 +26,15 @@
     "require-dev": {
         "friendsofphp/php-cs-fixer": "^3.94",
         "phpdot/container": "^0.7",
+        "phpdot/server": "^0.7",
         "phpstan/phpstan": "^2.0",
         "phpstan/phpstan-strict-rules": "^2.0",
         "phpunit/phpunit": "^13.0",
         "swoole/ide-helper": "^6.0"
     },
     "suggest": {
-        "phpdot/container": "The pooled() helper builds a scoped definition; the attributes and helper stay inert until a phpdot application wires them."
+        "phpdot/container": "The pooled() helper builds a scoped definition; the attributes and helper stay inert until a phpdot application wires them.",
+        "phpdot/server": "Bridge\\PoolDrain is a ServerListener that drains every pool when a worker exits; the server finds it when its listener scan covers vendor/phpdot."
     },
     "autoload": {
         "psr-4": {

@@ -179,6 +179,13 @@ $s->createCount; $s->closeCount; $s->timeoutCount; $s->waitingCount;
 - `suspendTimers(): void` — stop the idle/heartbeat timers **without** closing the pool, so
   in-flight `borrow()` calls still complete against live connections. Use it on `onWorkerExit`
   during a graceful drain; the OS closes pooled connections when the worker exits.
+- `drain(): void` — the worker-exit call: stop the timers and stop validating, so nothing parks
+  the exiting worker. `PoolRegistry::drainAll()` does it for every pool it built.
+
+With `phpdot/server`, nothing has to be written: `Bridge\PoolDrain` is a `#[ServerListener]` of
+`WorkerExiting` that calls `PoolRegistry::drainAll()`. The server finds it when its listener scan
+covers `vendor/phpdot`. Without it, a pool's timers hold an exiting worker's event loop until the
+server's shutdown window runs out.
 
 ### Framework Wiring — the DI way
 
