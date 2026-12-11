@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PHPdot\Pool\Tests\Integration;
 
+use ArrayObject;
 use PHPdot\Pool\Exception\BorrowTimeoutException;
 use PHPdot\Pool\Pool;
 use PHPdot\Pool\PoolConfig;
@@ -63,24 +64,24 @@ final class PoolExhaustionTest extends TestCase
             $pool->init();
 
             $conn = $pool->borrow();
-            $gotConnection = false;
+            $served = new ArrayObject();
 
             // Coroutine waits for a connection
-            Coroutine::create(function () use ($pool, &$gotConnection): void {
+            Coroutine::create(function () use ($pool, $served): void {
                 $c = $pool->borrow(); // will wait
-                $gotConnection = true;
+                $served->append($c);
                 $pool->release($c);
             });
 
             Coroutine::sleep(0.05); // let waiter start waiting
 
-            self::assertFalse($gotConnection); // still waiting
+            self::assertCount(0, $served); // still waiting
 
             $pool->release($conn); // release — waiter should get it
 
             Coroutine::sleep(0.05); // let waiter run
 
-            self::assertTrue($gotConnection);
+            self::assertCount(1, $served);
             self::assertSame(0, $pool->stats()->timeoutCount);
 
             $pool->close();

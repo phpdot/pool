@@ -44,7 +44,9 @@ final class PoolDrainTest extends TestCase
 
     protected function tearDown(): void
     {
-        foreach (glob($this->configDir . '/*.php') ?: [] as $file) {
+        $files = glob($this->configDir . '/*.php');
+
+        foreach ($files === false ? [] : $files as $file) {
             unlink($file);
         }
 

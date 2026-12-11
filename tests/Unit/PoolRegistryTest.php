@@ -7,6 +7,7 @@ namespace PHPdot\Pool\Tests\Unit;
 use PHPdot\Config\Configuration;
 use PHPdot\Container\Scope;
 use PHPdot\Pool\Exception\PoolException;
+use PHPdot\Pool\PoolConfig;
 
 use function PHPdot\Pool\pooled;
 
@@ -30,7 +31,9 @@ final class PoolRegistryTest extends TestCase
 
     protected function tearDown(): void
     {
-        foreach (glob($this->configDir . '/*.php') ?: [] as $file) {
+        $files = glob($this->configDir . '/*.php');
+
+        foreach ($files === false ? [] : $files as $file) {
             unlink($file);
         }
 
@@ -64,10 +67,14 @@ final class PoolRegistryTest extends TestCase
         $pool = $registry->pool('database', RegistryConnector::class);
         $config = new ReflectionProperty($pool, 'config');
 
-        self::assertSame(7, $config->getValue($pool)->maxConnections, "the block's pool key sizes the pool");
+        $poolConfig = $config->getValue($pool);
+        self::assertInstanceOf(PoolConfig::class, $poolConfig);
+        self::assertSame(7, $poolConfig->maxConnections, "the block's pool key sizes the pool");
 
         $connector = new ReflectionProperty($pool, 'connector');
-        $built = $connector->getValue($pool)->built;
+        $registryConnector = $connector->getValue($pool);
+        self::assertInstanceOf(RegistryConnector::class, $registryConnector);
+        $built = $registryConnector->built;
 
         self::assertCount(1, $built);
         self::assertSame('db.example', $built[0]->host, "the block's remaining keys hydrate the connector's config");
@@ -91,7 +98,9 @@ final class PoolRegistryTest extends TestCase
         $connector = new ReflectionProperty($pool, 'connector');
 
         self::assertInstanceOf(FakeConnection::class, $connection);
-        self::assertSame('cache.example', $connector->getValue($pool)->built[0]->host, 'the sub-block hydrates, not the section');
+        $registryConnector = $connector->getValue($pool);
+        self::assertInstanceOf(RegistryConnector::class, $registryConnector);
+        self::assertSame('cache.example', $registryConnector->built[0]->host, 'the sub-block hydrates, not the section');
     }
 
     #[Test]
@@ -116,14 +125,19 @@ final class PoolRegistryTest extends TestCase
 
         self::assertSame(Scope::SCOPED, $definition->scope, 'per-coroutine resolution, released at context end');
 
+        self::assertNotNull($definition->factory);
         $connection = ($definition->factory)($container);
         self::assertInstanceOf(FakeConnection::class, $connection);
         self::assertFalse($connection->closed);
 
+        self::assertNotNull($definition->onDestroy);
         ($definition->onDestroy)($connection, $container);
         self::assertTrue($connection->closed, 'the destroy hook releases through the registry');
     }
 
+    /**
+     * @param array<string, mixed> $data
+     */
     private function write(string $file, array $data): void
     {
         file_put_contents(
