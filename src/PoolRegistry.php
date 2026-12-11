@@ -73,13 +73,14 @@ final class PoolRegistry
      *
      * @param string $name The pool name: a section, or "section.pool" for a
      *                     multi-pool client's `pools` sub-block
-     * @param class-string<ConnectorInterface> $connector The client package's connector
+     * @param class-string<ConnectorInterface>|ConnectorFactory $connector The client package's connector, or the
+     *                                                                     factory that builds it from its own block
      *
      * @throws PoolException When the named block is missing or malformed
      *
      * @return object The borrowed or dedicated connection
      */
-    public function connection(string $name, string $connector): object
+    public function connection(string $name, string|ConnectorFactory $connector): object
     {
         if (Coroutine::getCid() < 0) {
             $instance = $this->connector($name, $connector);
@@ -97,12 +98,12 @@ final class PoolRegistry
      * coroutine, closed when it was dedicated.
      *
      * @param string $name The pool name the connection came from
-     * @param class-string<ConnectorInterface> $connector The client package's connector
+     * @param class-string<ConnectorInterface>|ConnectorFactory $connector The connector it was resolved with
      * @param object $connection The connection to return
      *
      * @return void
      */
-    public function release(string $name, string $connector, object $connection): void
+    public function release(string $name, string|ConnectorFactory $connector, object $connection): void
     {
         if (isset($this->dedicated[$connection])) {
             $instance = $this->dedicated[$connection];
@@ -123,17 +124,17 @@ final class PoolRegistry
      * The named pool, built lazily on first use and reused thereafter.
      *
      * @param string $name The pool name
-     * @param class-string<ConnectorInterface> $connector The client package's connector
+     * @param class-string<ConnectorInterface>|ConnectorFactory $connector The client package's connector, or its factory
      *
      * @return Pool
      */
-    public function pool(string $name, string $connector): Pool
+    public function pool(string $name, string|ConnectorFactory $connector): Pool
     {
         if (isset($this->pools[$name])) {
             return $this->pools[$name];
         }
 
-        $block = $this->block($name);
+        $block = $connector instanceof ConnectorFactory ? $connector->block : $this->block($name);
         $sizing = $block['pool'] ?? [];
         $poolSettings = is_array($sizing) ? $sizing : [];
 
@@ -214,17 +215,26 @@ final class PoolRegistry
      * from the block's non-pool keys, every later parameter resolves from the
      * container or takes its declared default.
      *
+     * A factory's connector is built by its own closure from its own block instead.
+     *
      * @param string $name The pool name, for the block lookup
-     * @param class-string<ConnectorInterface> $connector The connector class
+     * @param class-string<ConnectorInterface>|ConnectorFactory $connector The connector class, or its factory
      *
      * @throws PoolException When the connector cannot be built from the block
      *
      * @return ConnectorInterface
      */
-    private function connector(string $name, string $connector): ConnectorInterface
+    private function connector(string $name, string|ConnectorFactory $connector): ConnectorInterface
     {
         if (isset($this->connectors[$name])) {
             return $this->connectors[$name];
+        }
+
+        if ($connector instanceof ConnectorFactory) {
+            $block = $connector->block;
+            unset($block['pool']);
+
+            return $this->connectors[$name] = ($connector->build)($block);
         }
 
         $block = $this->block($name);

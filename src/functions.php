@@ -33,9 +33,10 @@ if (!function_exists('PHPdot\\Pool\\pooled')) {
      *
      * @param string $name The pool name: a section, or "section.pool" for a
      *                     multi-pool client's `pools` sub-block
-     * @param class-string<ConnectorInterface> $connector The client package's connector
+     * @param class-string<ConnectorInterface>|ConnectorFactory $connector The client package's connector, or the
+     *                                                                     factory that builds it from its own block
      */
-    function pooled(string $name, string $connector): ScopedDefinition
+    function pooled(string $name, string|ConnectorFactory $connector): ScopedDefinition
     {
         return scoped(
             static fn(ContainerInterface $container): object => registryOf($container)

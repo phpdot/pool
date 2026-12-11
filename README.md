@@ -198,30 +198,48 @@ migrations) the same definition hands a dedicated, unpooled connection.
 ```php
 use function PHPdot\Pool\pooled;
 
-$builder->add(DatabaseConnection::class, pooled('database', DatabaseConnector::class));
-$builder->add('redis.cache',             pooled('redis.cache', RedisConnector::class));
+$builder->add(RedisConnection::class, pooled('redis', RedisConnector::class));
+$builder->add('redis.cache',         pooled('redis.cache', RedisConnector::class));
 ```
 
 Each pool reads its own client's config block: the `pool` key sizes the pool, everything
 else in the block hydrates the connector's configuration — when that parameter is a concrete
-class (`RedisConnector(RedisConfig)`), automatically; when it is an interface
-(`DatabaseConnector(ConnectionConfig)`), bind the interface and the registry resolves it
-from the container. Dotted names address a multi-pool client's `pools` sub-block.
+class (`RedisConnector(RedisConfig)`), automatically; when it is an interface, bind the
+interface and the registry resolves it from the container. Dotted names address a multi-pool
+client's `pools` sub-block.
 
 ```php
-// config/database.php
+// config/redis.php
 return [
-    'host' => env('DB_HOST'),
+    'host' => env('REDIS_HOST'),
     'pool' => ['min' => 5, 'max' => 100],
 ];
 
-// config/redis.php
+// config/redis.php, several pools
 return [
     'pools' => [
         'cache'   => ['host' => env('REDIS_CACHE_HOST'),   'pool' => ['max' => 20]],
         'session' => ['host' => env('REDIS_SESSION_HOST'), 'pool' => ['max' => 5]],
     ],
 ];
+```
+
+A client whose connections do not sit in a `pools` sub-block — a database with
+`connections.<name>`, each a different driver — builds its connectors itself: it passes a
+`ConnectorFactory` instead of a connector class, carrying the connection's own block (its `pool`
+key sizes the pool, as anywhere else) and the closure that builds the connector from the rest of
+the block. The registry then reads no config section for that name.
+
+```php
+use PHPdot\Pool\ConnectorFactory;
+use function PHPdot\Pool\pooled;
+
+$block = ['driver' => 'pgsql', 'database' => 'reports', 'pool' => ['max' => 20]];
+
+$builder->add('db.reports', pooled('database.reports', new ConnectorFactory(
+    $block,
+    static fn(array $block): DatabaseConnector => $factory->connector('reports', $block),
+)));
 ```
 
 **Sizing model:** a scoped connection is held for the whole request, so a pool's `max` must

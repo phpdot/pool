@@ -6,6 +6,7 @@ namespace PHPdot\Pool\Tests\Unit;
 
 use PHPdot\Config\Configuration;
 use PHPdot\Container\Scope;
+use PHPdot\Pool\ConnectorFactory;
 use PHPdot\Pool\Exception\PoolException;
 use PHPdot\Pool\PoolConfig;
 
@@ -14,6 +15,7 @@ use function PHPdot\Pool\pooled;
 use PHPdot\Pool\PoolRegistry;
 use PHPdot\Pool\Tests\Fixtures\FakeConnection;
 use PHPdot\Pool\Tests\Fixtures\MapContainer;
+use PHPdot\Pool\Tests\Fixtures\RegistryConfig;
 use PHPdot\Pool\Tests\Fixtures\RegistryConnector;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
@@ -129,6 +131,55 @@ final class PoolRegistryTest extends TestCase
         $connection = ($definition->factory)($container);
         self::assertInstanceOf(FakeConnection::class, $connection);
         self::assertFalse($connection->closed);
+
+        self::assertNotNull($definition->onDestroy);
+        ($definition->onDestroy)($connection, $container);
+        self::assertTrue($connection->closed, 'the destroy hook releases through the registry');
+    }
+
+    #[Test]
+    public function aFactoryBuildsTheConnectorFromItsOwnBlockAndThePoolKeySizesThePool(): void
+    {
+        $registry = $this->registry();
+        $given = [];
+        $factory = new ConnectorFactory(
+            ['host' => 'reports.example', 'port' => 5433, 'pool' => ['min' => 1, 'max' => 3]],
+            static function (array $block) use (&$given): RegistryConnector {
+                $given = $block;
+                $host = $block['host'] ?? null;
+                $port = $block['port'] ?? null;
+
+                return new RegistryConnector(new RegistryConfig(is_string($host) ? $host : '', is_int($port) ? $port : 0));
+            },
+        );
+
+        $connection = $registry->connection('database.reports', $factory);
+        $pool = $registry->pool('database.reports', $factory);
+
+        self::assertInstanceOf(FakeConnection::class, $connection);
+        self::assertSame(['host' => 'reports.example', 'port' => 5433], $given, 'the closure gets the block without its pool key');
+
+        $poolConfig = new ReflectionProperty($pool, 'config')->getValue($pool);
+        self::assertInstanceOf(PoolConfig::class, $poolConfig);
+        self::assertSame(3, $poolConfig->maxConnections, "the factory block's pool key sizes the pool");
+
+        $registry->release('database.reports', $factory, $connection);
+        self::assertTrue($connection->closed, 'outside a coroutine the dedicated connection closes on release');
+    }
+
+    #[Test]
+    public function pooledTakesAFactoryAndBorrowsAndReleasesThroughIt(): void
+    {
+        $registry = $this->registry();
+        $container = new MapContainer([PoolRegistry::class => $registry]);
+        $factory = new ConnectorFactory(['host' => 'reports.example'], static fn(array $block): RegistryConnector => new RegistryConnector(new RegistryConfig()));
+
+        $definition = pooled('database.reports', $factory);
+
+        self::assertSame(Scope::SCOPED, $definition->scope);
+        self::assertNotNull($definition->factory);
+        $connection = ($definition->factory)($container);
+        self::assertInstanceOf(FakeConnection::class, $connection);
 
         self::assertNotNull($definition->onDestroy);
         ($definition->onDestroy)($connection, $container);
