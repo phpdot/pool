@@ -34,7 +34,7 @@
     },
     "suggest": {
         "phpdot/container": "The pooled() helper builds a scoped definition; the attributes and helper stay inert until a phpdot application wires them.",
-        "phpdot/server": "Bridge\\PoolDrain is a ServerListener that drains every pool when a worker exits; the server finds it when its listener scan covers vendor/phpdot."
+        "phpdot/server": "Bridge\\PoolStart builds the worker's pool registry as the worker starts and Bridge\\PoolDrain drains it as the worker exits; phpdot/package finds both and the server subscribes them."
     },
     "autoload": {
         "psr-4": {

@@ -10,9 +10,10 @@ declare(strict_types=1);
  * `config/database.php` section, `redis.cache` reads the `pools.cache` block of
  * `config/redis.php`. The block's `pool` key sizes the pool; everything else in
  * the block hydrates the connector's own configuration DTO, discovered from the
- * connector's first constructor parameter. Pools are built lazily on first use,
- * inside the worker that first resolves them, and self-initialise on first
- * borrow.
+ * connector's first constructor parameter. The registry lives as long as the
+ * worker (#[Singleton]; PoolStart builds it as the worker starts, PoolDrain
+ * drains it as the worker exits), so every request of a worker borrows from the
+ * same pools. Pools are built on first use and self-initialise on first borrow.
  *
  * Outside a coroutine — CLI, boot, migrations — `connection()` hands a
  * dedicated, unpooled connection whose `release()` closes it, so the same call
@@ -25,6 +26,7 @@ declare(strict_types=1);
 namespace PHPdot\Pool;
 
 use PHPdot\Config\Configuration;
+use PHPdot\Container\Attribute\Singleton;
 use PHPdot\Contracts\Pool\ConnectorInterface;
 use PHPdot\Pool\Exception\PoolException;
 use Psr\Container\ContainerInterface;
@@ -34,6 +36,7 @@ use SplObjectStorage;
 use Swoole\Coroutine;
 use Throwable;
 
+#[Singleton]
 final class PoolRegistry
 {
     /**
@@ -53,6 +56,11 @@ final class PoolRegistry
      * @var SplObjectStorage<object, ConnectorInterface>
      */
     private readonly SplObjectStorage $dedicated;
+
+    /**
+     * Set by drainAll(): the worker is exiting, so a pool built from now on starts drained.
+     */
+    private bool $draining = false;
 
     /**
      * Wire the registry to the application's configuration and container.
@@ -138,10 +146,16 @@ final class PoolRegistry
         $sizing = $block['pool'] ?? [];
         $poolSettings = is_array($sizing) ? $sizing : [];
 
-        return $this->pools[$name] = new Pool(
+        $pool = $this->pools[$name] = new Pool(
             $this->connector($name, $connector),
             $this->poolConfig($this->stringKeys($poolSettings)),
         );
+
+        if ($this->draining) {
+            $pool->drain();
+        }
+
+        return $pool;
     }
 
     /**
@@ -163,11 +177,14 @@ final class PoolRegistry
      * validation — a parked liveness ping on release holds the worker drain
      * open past every deadline, and closing answers instantly. Pools stay
      * borrowable: a borrower still finishing work gets a fresh connection.
+     * A pool first built after the drain is drained as it is built.
      *
      * @return void
      */
     public function drainAll(): void
     {
+        $this->draining = true;
+
         foreach ($this->pools as $pool) {
             $pool->drain();
         }

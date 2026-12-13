@@ -102,17 +102,29 @@ final class Pool
 
         $now = microtime(true);
 
-        for ($i = 0; $i < $this->config->minConnections; $i++) {
+        for ($i = 0; $i < $this->config->minConnections && $this->currentCount < $this->config->maxConnections; $i++) {
+            /**
+             * The slot is taken before connect() yields, as borrow() does, so a borrower arriving meanwhile cannot
+             * take it too and push the pool past maxConnections.
+             */
+            $this->currentCount++;
+
             try {
                 $connection = $this->connector->connect();
                 $this->channel->push(new PooledItem($connection, $now));
-                $this->currentCount++;
                 $this->createCount++;
             } catch (Throwable) {
+                $this->currentCount--;
             }
         }
 
-        $this->startTimers();
+        /**
+         * connect() yields: a drain or close that arrived meanwhile must not find its timers started again behind it,
+         * holding the exiting worker open.
+         */
+        if (!$this->draining && !$this->closed) {
+            $this->startTimers();
+        }
     }
 
     /**

@@ -182,10 +182,13 @@ $s->createCount; $s->closeCount; $s->timeoutCount; $s->waitingCount;
 - `drain(): void` — the worker-exit call: stop the timers and stop validating, so nothing parks
   the exiting worker. `PoolRegistry::drainAll()` does it for every pool it built.
 
-With `phpdot/server`, nothing has to be written: `Bridge\PoolDrain` is a `#[ServerListener]` of
-`WorkerExiting` that calls `PoolRegistry::drainAll()`. The server finds it when its listener scan
-covers `vendor/phpdot`. Without it, a pool's timers hold an exiting worker's event loop until the
-server's shutdown window runs out.
+With `phpdot/server`, nothing has to be written. `PoolRegistry` is a `#[Singleton]`: one registry,
+and so one set of pools, for the whole life of a worker. `Bridge\PoolStart` (a `#[ServerListener]`
+of `WorkerStarted`) builds it as the worker starts, and `Bridge\PoolDrain` (of `WorkerExiting`)
+calls `PoolRegistry::drainAll()` as it exits; a pool first built after the drain starts drained.
+phpdot/package finds both when it builds the definitions and the server subscribes them. Without
+the drain, a pool's timers hold an exiting worker's event loop until the server's shutdown window
+runs out.
 
 ### Framework Wiring — the DI way
 
@@ -249,21 +252,8 @@ connection. Long-lived coroutines (SSE, WebSocket streams) must not hold a scope
 for the stream's lifetime: resolve them through `PoolRegistry::connection()` and release
 when the work, not the stream, ends.
 
-The one lifecycle an application still owns is the worker-exit drain — stop the maintenance
-timers so an exiting worker's event loop can close, never closing the pool itself:
-
-```php
-#[ServerListener]
-final class DrainPools
-{
-    public function __construct(private readonly PoolRegistry $pools) {}
-
-    public function __invoke(WorkerExiting $event): void
-    {
-        $this->pools->suspendAll();
-    }
-}
-```
+The worker-exit drain is the package's own (`Bridge\PoolDrain`, above): an application writes
+nothing for it.
 
 For direct, manual wiring the low-level hooks remain: construct the pool after the worker
 fork, `suspendTimers()` on worker exit, `close()` on worker stop.

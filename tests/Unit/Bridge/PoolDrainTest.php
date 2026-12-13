@@ -68,13 +68,13 @@ final class PoolDrainTest extends TestCase
     }
 
     #[Test]
-    public function withNoPoolsBuiltItDoesNothing(): void
+    public function aPoolFirstBuiltAfterTheDrainStartsDrained(): void
     {
         $registry = new PoolRegistry(new Configuration($this->configDir, 'production'), new MapContainer());
 
         new PoolDrain($registry)(new ReflectionClass(WorkerExiting::class)->newInstanceWithoutConstructor());
 
-        self::assertFalse($this->draining($registry->pool('database', RegistryConnector::class)));
+        self::assertTrue($this->draining($registry->pool('database', RegistryConnector::class)));
     }
 
     #[Test]
