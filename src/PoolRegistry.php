@@ -251,7 +251,7 @@ final class PoolRegistry
             $block = $connector->block;
             unset($block['pool']);
 
-            return $this->connectors[$name] = ($connector->build)($block);
+            return $this->connectors[$name] = ($connector->build)($block, $this->container);
         }
 
         $block = $this->block($name);

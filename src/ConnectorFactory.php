@@ -17,12 +17,14 @@ namespace PHPdot\Pool;
 
 use Closure;
 use PHPdot\Contracts\Pool\ConnectorInterface;
+use Psr\Container\ContainerInterface;
 
 final readonly class ConnectorFactory
 {
     /**
      * @param array<string, mixed> $block The connection's block; its `pool` key sizes the pool
-     * @param Closure(array<string, mixed>): ConnectorInterface $build Builds the connector from the block, `pool` removed
+     * @param Closure(array<string, mixed>, ContainerInterface): ConnectorInterface $build Builds the connector from the block, `pool`
+     *                                                                                     removed, with the container for what it needs beside it (a tracer)
      */
     public function __construct(
         public array $block,

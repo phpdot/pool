@@ -19,6 +19,7 @@ use PHPdot\Pool\Tests\Fixtures\RegistryConfig;
 use PHPdot\Pool\Tests\Fixtures\RegistryConnector;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
+use Psr\Container\ContainerInterface;
 use ReflectionProperty;
 
 final class PoolRegistryTest extends TestCase
@@ -140,12 +141,15 @@ final class PoolRegistryTest extends TestCase
     #[Test]
     public function aFactoryBuildsTheConnectorFromItsOwnBlockAndThePoolKeySizesThePool(): void
     {
-        $registry = $this->registry();
+        $container = new MapContainer();
+        $registry = new PoolRegistry(new Configuration($this->configDir, 'production'), $container);
         $given = [];
+        $from = null;
         $factory = new ConnectorFactory(
             ['host' => 'reports.example', 'port' => 5433, 'pool' => ['min' => 1, 'max' => 3]],
-            static function (array $block) use (&$given): RegistryConnector {
+            static function (array $block, ContainerInterface $container) use (&$given, &$from): RegistryConnector {
                 $given = $block;
+                $from = $container;
                 $host = $block['host'] ?? null;
                 $port = $block['port'] ?? null;
 
@@ -158,6 +162,7 @@ final class PoolRegistryTest extends TestCase
 
         self::assertInstanceOf(FakeConnection::class, $connection);
         self::assertSame(['host' => 'reports.example', 'port' => 5433], $given, 'the closure gets the block without its pool key');
+        self::assertSame($container, $from, 'and the container, for what the connector needs beside its block');
 
         $poolConfig = new ReflectionProperty($pool, 'config')->getValue($pool);
         self::assertInstanceOf(PoolConfig::class, $poolConfig);

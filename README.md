@@ -231,7 +231,8 @@ A client whose connections do not sit in a `pools` sub-block — a database with
 `connections.<name>`, each a different driver — builds its connectors itself: it passes a
 `ConnectorFactory` instead of a connector class, carrying the connection's own block (its `pool`
 key sizes the pool, as anywhere else) and the closure that builds the connector from the rest of
-the block. The registry then reads no config section for that name.
+the block. The closure also receives the container, for what the connector needs beside its block
+(the tracer). The registry then reads no config section for that name.
 
 ```php
 use PHPdot\Pool\ConnectorFactory;
