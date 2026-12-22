@@ -54,6 +54,14 @@ final class PoolConfigTest extends TestCase
     }
 
     #[Test]
+    public function aNegativeLifetimeIsRejected(): void
+    {
+        $this->expectException(PoolException::class);
+
+        new PoolConfig(maxLifetime: -1.0);
+    }
+
+    #[Test]
     public function minEqualsMaxIsValid(): void
     {
         $config = new PoolConfig(minConnections: 4, maxConnections: 4);

@@ -35,7 +35,7 @@ final class Pool
     private int $currentCount = 0;
 
     /**
-     * @var array<int, true> spl_object_id => true for borrowed connections
+     * @var array<int, float> spl_object_id => when it was created, for borrowed connections
      */
     private array $borrowed = [];
 
@@ -111,7 +111,7 @@ final class Pool
 
             try {
                 $connection = $this->connector->connect();
-                $this->channel->push(new PooledItem($connection, $now));
+                $this->channel->push(new PooledItem($connection, $now, $now));
                 $this->createCount++;
             } catch (Throwable) {
                 $this->currentCount--;
@@ -163,7 +163,7 @@ final class Pool
                 $live = $this->validateBorrowedItem($item);
 
                 if ($live !== null) {
-                    return $this->markBorrowed($live);
+                    return $this->markBorrowed($live, $item->createdAt);
                 }
 
                 continue;
@@ -176,7 +176,7 @@ final class Pool
                     $connection = $this->connector->connect();
                     $this->createCount++;
 
-                    return $this->markBorrowed($connection);
+                    return $this->markBorrowed($connection, microtime(true));
                 } catch (Throwable $e) {
                     $this->currentCount--;
 
@@ -195,7 +195,7 @@ final class Pool
                 $live = $this->validateBorrowedItem($item);
 
                 if ($live !== null) {
-                    return $this->markBorrowed($live);
+                    return $this->markBorrowed($live, $item->createdAt);
                 }
 
                 continue;
@@ -221,7 +221,7 @@ final class Pool
      * Validate a popped item per the validate-on-borrow policy.
      *
      * Returns the connection if it should be handed out, or null if it was
-     * dead and has been closed (caller should try again).
+     * past its lifetime or dead and has been closed (caller should try again).
      *
      * @param PooledItem $item
      *
@@ -229,6 +229,12 @@ final class Pool
      */
     private function validateBorrowedItem(PooledItem $item): object|null
     {
+        if ($this->retired($item->createdAt)) {
+            $this->closeConnection($item->connection);
+
+            return null;
+        }
+
         if ($this->draining || !$this->shouldValidateOnBorrow($item)) {
             return $item->connection;
         }
@@ -266,6 +272,9 @@ final class Pool
     /**
      * Return a connection to the pool for reuse.
      *
+     * Every returned connection is cleaned through the connector's `reset()`
+     * first; one that cannot be cleaned is closed and the pool refilled. Only
+     * then, when `validateOnReturn` is set, is it checked with `isAlive()`.
      * Double release is silently ignored to prevent Channel corruption.
      *
      * @param object $connection
@@ -280,6 +289,7 @@ final class Pool
             return;
         }
 
+        $createdAt = $this->borrowed[$id];
         unset($this->borrowed[$id]);
         $this->releaseCount++;
 
@@ -289,14 +299,81 @@ final class Pool
             return;
         }
 
-        if ($this->config->validateOnReturn && !$this->connector->isAlive($connection)) {
+        if ($this->retired($createdAt)) {
             $this->closeConnection($connection);
             $this->refill();
 
             return;
         }
 
-        $this->channel->push(new PooledItem($connection, microtime(true)));
+        /**
+         * Cleaned always, whatever validateOnReturn says: that setting governs the liveness check, and a pool that
+         * skips the check must still never hand one borrower's transaction or session settings to the next.
+         */
+        if (!$this->cleaned($connection)) {
+            $this->closeConnection($connection);
+            $this->refill();
+
+            return;
+        }
+
+        if ($this->config->validateOnReturn && !$this->checked($connection)) {
+            $this->closeConnection($connection);
+            $this->refill();
+
+            return;
+        }
+
+        $this->channel->push(new PooledItem($connection, microtime(true), $createdAt));
+    }
+
+    /**
+     * Check a cleaned connection with the connector's isAlive(), and say whether the pool can still take it back.
+     *
+     * The ping talks to the server and yields, as reset() does: a close or drain that arrived meanwhile must not find
+     * the connection pushed into a channel nobody takes from again, so the pool's state is asked after it.
+     *
+     * @param object $connection
+     *
+     * @return bool
+     */
+    private function checked(object $connection): bool
+    {
+        return $this->connector->isAlive($connection) && !$this->closed && !$this->draining;
+    }
+
+    /**
+     * Clean a returned connection through its connector, and say whether the pool can still take it back. A connector
+     * that throws despite its contract counts as a connection that could not be cleaned.
+     *
+     * reset() talks to the server and yields: a close or drain that arrived meanwhile must not find the connection
+     * pushed into a channel nobody takes from again, so the pool's state is asked after it.
+     *
+     * @param object $connection
+     *
+     * @return bool
+     */
+    private function cleaned(object $connection): bool
+    {
+        try {
+            $clean = $this->connector->reset($connection);
+        } catch (Throwable) {
+            $clean = false;
+        }
+
+        return $clean && !$this->closed && !$this->draining;
+    }
+
+    /**
+     * Whether a connection created then has lived past maxLifetime and must be retired.
+     *
+     * @param float $createdAt
+     *
+     * @return bool
+     */
+    private function retired(float $createdAt): bool
+    {
+        return $this->config->maxLifetime > 0.0 && microtime(true) - $createdAt >= $this->config->maxLifetime;
     }
 
     /**
@@ -440,9 +517,9 @@ final class Pool
      *
      * @return object
      */
-    private function markBorrowed(object $connection): object
+    private function markBorrowed(object $connection, float $createdAt): object
     {
-        $this->borrowed[spl_object_id($connection)] = true;
+        $this->borrowed[spl_object_id($connection)] = $createdAt;
         $this->borrowCount++;
 
         return $connection;
@@ -473,7 +550,7 @@ final class Pool
      */
     private function startTimers(): void
     {
-        if ($this->config->maxIdleTime > 0.0 && $this->config->idleCheckInterval > 0.0) {
+        if ($this->config->idleCheckInterval > 0.0 && ($this->config->maxIdleTime > 0.0 || $this->config->maxLifetime > 0.0)) {
             $timerId = Timer::tick(
                 (int) ($this->config->idleCheckInterval * 1000),
                 $this->idleCleanup(...),
@@ -515,8 +592,9 @@ final class Pool
     }
 
     /**
-     * Idle cleanup: close connections that have been idle too long.
-     * Maintains minConnections. Skips if borrowers are waiting.
+     * Idle cleanup: close connections past maxLifetime, whatever minConnections
+     * says, and connections idle too long while above minConnections; then
+     * refill. Skips if borrowers are waiting.
      *
      * @return void
      */
@@ -542,7 +620,9 @@ final class Pool
 
             $idleSeconds = $now - $item->lastReleasedAt;
 
-            if ($idleSeconds > $this->config->maxIdleTime && $this->currentCount > $this->config->minConnections) {
+            if ($this->retired($item->createdAt)) {
+                $this->closeConnection($item->connection);
+            } elseif ($this->config->maxIdleTime > 0.0 && $idleSeconds > $this->config->maxIdleTime && $this->currentCount > $this->config->minConnections) {
                 $this->closeConnection($item->connection);
             } else {
                 $keep[] = $item;
@@ -596,23 +676,50 @@ final class Pool
     }
 
     /**
-     * Refill pool to minConnections if it has dropped below.
+     * Refill pool to minConnections if it has dropped below; never for a pool
+     * that is closed or draining.
      *
      * @return void
      */
     private function refill(): void
     {
-        $now = microtime(true);
+        if ($this->closed || $this->draining) {
+            return;
+        }
 
         while ($this->currentCount < $this->config->minConnections) {
+            /**
+             * The slot is reserved before connect(), which yields: two refills, or a refill and a growing borrow,
+             * never pass maxConnections together.
+             */
+            $this->currentCount++;
+
             try {
                 $connection = $this->connector->connect();
-                $this->channel->push(new PooledItem($connection, $now));
-                $this->currentCount++;
-                $this->createCount++;
             } catch (Throwable) {
+                $this->currentCount--;
+
                 break;
             }
+
+            $now = microtime(true);
+
+            if ($this->stopping()) {
+                $this->closeConnection($connection);
+
+                return;
+            }
+
+            $this->channel->push(new PooledItem($connection, $now, $now));
+            $this->createCount++;
         }
+    }
+
+    /**
+     * Whether the pool closed or began draining, read again after a call that yields.
+     */
+    private function stopping(): bool
+    {
+        return $this->closed || $this->draining;
     }
 }

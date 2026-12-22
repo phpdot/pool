@@ -14,6 +14,8 @@ final class SlowConnector implements ConnectorInterface
 {
     public int $createCount = 0;
 
+    public int $resetCount = 0;
+
     public function connect(): object
     {
         Coroutine::sleep(0.01);
@@ -24,6 +26,13 @@ final class SlowConnector implements ConnectorInterface
 
     public function isAlive(object $connection): bool
     {
+        return true;
+    }
+
+    public function reset(object $connection): bool
+    {
+        $this->resetCount++;
+
         return true;
     }
 

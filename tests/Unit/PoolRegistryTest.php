@@ -191,6 +191,56 @@ final class PoolRegistryTest extends TestCase
         self::assertTrue($connection->closed, 'the destroy hook releases through the registry');
     }
 
+    #[Test]
+    public function configPoolGivesTheDefaultsAndAPoolsOwnKeyOverridesThem(): void
+    {
+        $this->write('pool.php', ['maxConnections' => 12, 'maxLifetime' => 900, 'validateOnReturn' => false, 'heartbeatInterval' => 120]);
+        $this->write('database.php', ['host' => 'db.example', 'pool' => ['max' => 4, 'maxLifetime' => 60]]);
+        $this->write('redis.php', ['host' => 'r.example']);
+        $registry = $this->registry();
+
+        $database = $this->poolConfig($registry, 'database');
+        $redis = $this->poolConfig($registry, 'redis');
+
+        self::assertSame(4, $database->maxConnections, "the pool's own key wins");
+        self::assertSame(60.0, $database->maxLifetime);
+        self::assertFalse($database->validateOnReturn, 'the rest comes from config/pool.php');
+        self::assertSame(120.0, $database->heartbeatInterval);
+        self::assertSame(2, $database->minConnections);
+        self::assertSame(12, $redis->maxConnections);
+        self::assertSame(900.0, $redis->maxLifetime);
+    }
+
+    #[Test]
+    public function aPoolsOwnCapLowersTheDefaultMinimum(): void
+    {
+        $this->write('pool.php', ['minConnections' => 5]);
+        $this->write('database.php', ['host' => 'db.example', 'pool' => ['max' => 3]]);
+
+        $database = $this->poolConfig($this->registry(), 'database');
+
+        self::assertSame(3, $database->maxConnections);
+        self::assertSame(3, $database->minConnections);
+    }
+
+    #[Test]
+    public function withNoConfigPoolTheLifetimeIsHalfAnHour(): void
+    {
+        $this->write('database.php', ['host' => 'db.example']);
+
+        self::assertSame(1800.0, $this->poolConfig($this->registry(), 'database')->maxLifetime);
+    }
+
+    private function poolConfig(PoolRegistry $registry, string $name): PoolConfig
+    {
+        $registry->connection($name, RegistryConnector::class);
+        $pool = $registry->pool($name, RegistryConnector::class);
+        $config = new ReflectionProperty($pool, 'config')->getValue($pool);
+        self::assertInstanceOf(PoolConfig::class, $config);
+
+        return $config;
+    }
+
     /**
      * @param array<string, mixed> $data
      */

@@ -297,27 +297,52 @@ final class PoolRegistry
     }
 
     /**
-     * A `pool` sizing block onto a PoolConfig, by full or shorthand keys.
+     * A `pool` sizing block onto a PoolConfig, by full or shorthand keys. The application's own `pool` section
+     * (config/pool.php) gives every pool its defaults; a pool's own key overrides one.
      *
-     * @param array<string, mixed> $pool The `pool` key's value
+     * @param array<string, mixed> $own The `pool` key's value
      *
      * @return PoolConfig
      */
-    private function poolConfig(array $pool): PoolConfig
+    private function poolConfig(array $own): PoolConfig
     {
-        $min = $pool['min'] ?? $pool['minConnections'] ?? 2;
-        $max = $pool['max'] ?? $pool['maxConnections'] ?? 10;
+        $defaults = $this->stringKeys($this->config->section('pool'));
+        $pool = $own + $defaults;
+        $max = $this->int($own, 'max', 'maxConnections') ?? $this->int($defaults, 'max', 'maxConnections') ?? 10;
+
+        /**
+         * A pool whose own block caps it below the shared minimum (a client that serialises through one connection)
+         * keeps that cap: the shared minimum is lowered to it, never refused.
+         */
+        $min = $this->int($own, 'min', 'minConnections') ?? min($this->int($defaults, 'min', 'minConnections') ?? 2, $max);
 
         return new PoolConfig(
-            minConnections: is_int($min) ? $min : 2,
-            maxConnections: is_int($max) ? $max : 10,
+            minConnections: $min,
+            maxConnections: $max,
             borrowTimeout: $this->float($pool, 'borrowTimeout', 3.0),
             maxIdleTime: $this->float($pool, 'maxIdleTime', 300.0),
             idleCheckInterval: $this->float($pool, 'idleCheckInterval', 30.0),
             heartbeatInterval: $this->float($pool, 'heartbeatInterval', 0.0),
             validateOnBorrowAfterIdle: $this->float($pool, 'validateOnBorrowAfterIdle', 5.0),
             validateOnReturn: is_bool($pool['validateOnReturn'] ?? null) ? $pool['validateOnReturn'] : true,
+            maxLifetime: $this->float($pool, 'maxLifetime', 1800.0),
         );
+    }
+
+    /**
+     * A size by its shorthand or its full key, or null when the block names neither as an integer.
+     *
+     * @param array<string, mixed> $pool The sizing block
+     * @param string $short The shorthand key (min, max)
+     * @param string $full The full key (minConnections, maxConnections)
+     *
+     * @return int|null
+     */
+    private function int(array $pool, string $short, string $full): int|null
+    {
+        $value = $pool[$short] ?? $pool[$full] ?? null;
+
+        return is_int($value) ? $value : null;
     }
 
     /**

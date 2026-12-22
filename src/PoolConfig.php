@@ -34,6 +34,10 @@ final readonly class PoolConfig
      *                               command threw (a Redis blip, a killed server) can't be handed back
      *                               out before the idle gate catches it. Set false only when `isAlive()`
      *                               is expensive.
+     * @param float $maxLifetime Seconds a connection lives from its creation before it is retired: closed when it
+     *                           is released or found idle past it, never while borrowed, and replaced. A server, a
+     *                           proxy or a firewall drops long-lived connections on its own clock; retiring them first
+     *                           keeps that drop from reaching a borrower. 0.0 = never. Default: 1800.0.
      */
     public function __construct(
         public int $minConnections = 2,
@@ -44,11 +48,16 @@ final readonly class PoolConfig
         public float $heartbeatInterval = 0.0,
         public float $validateOnBorrowAfterIdle = 5.0,
         public bool $validateOnReturn = true,
+        public float $maxLifetime = 1800.0,
     ) {
         if ($minConnections > $maxConnections) {
             throw new PoolException(
                 "Pool configuration: minConnections ({$minConnections}) cannot exceed maxConnections ({$maxConnections})",
             );
+        }
+
+        if ($maxLifetime < 0.0) {
+            throw new PoolException("Pool configuration: maxLifetime ({$maxLifetime}) cannot be negative");
         }
     }
 }

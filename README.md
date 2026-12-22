@@ -48,7 +48,7 @@ composer require phpdot/pool
 
 The pool does not know what it pools. A connector — implementing
 `PHPdot\Contracts\Pool\ConnectorInterface` (shipped by `phpdot/contracts`) — tells it how to
-create, health-check, and close the underlying object.
+create, health-check, clean, and close the underlying object.
 
 ```php
 use PHPdot\Contracts\Pool\ConnectorInterface;
@@ -68,6 +68,14 @@ final class RedisConnector implements ConnectorInterface
         return $connection->ping() === true; // lightweight server round-trip
     }
 
+    public function reset(object $connection): bool
+    {
+        $connection->discard();             // drop a MULTI the borrower left open
+        $connection->select(0);             // and any database it switched to
+
+        return $connection->isConnected();  // false: lost, the pool closes it
+    }
+
     public function close(object $connection): void
     {
         $connection->close();
@@ -75,8 +83,16 @@ final class RedisConnector implements ConnectorInterface
 }
 ```
 
-`isAlive()` should be a single cheap round-trip (e.g. `PING`, `SELECT 1`); only a server-side
-check catches connections killed by idle timeouts, firewall drops, or restarts.
+The four methods:
+
+- `connect()` builds a connection ready to use.
+- `isAlive()` only checks. It should be a single cheap round-trip (e.g. `PING`, `SELECT 1`); only a
+  server-side check catches connections killed by idle timeouts, firewall drops, or restarts.
+- `reset()` puts a returned connection back as a fresh borrower expects it: what the last borrower
+  left (an open transaction, session settings, a switched database) is undone, so the next
+  borrower never inherits it. It must not throw; `false` means it could not be cleaned, and the
+  pool closes it.
+- `close()` destroys it; it must not throw.
 
 ### Create and Initialize
 
@@ -110,7 +126,11 @@ try {
 - `borrow(): object` — throws `PHPdot\Pool\Exception\BorrowTimeoutException` when none becomes
   available within `borrowTimeout`, or `PHPdot\Pool\Exception\PoolClosedException` after `close()`.
 - `release(object $connection): void` — returns the connection to the pool; releasing an unknown
-  or already-released connection is silently ignored.
+  or already-released connection is silently ignored. Every returned connection is cleaned with
+  the connector's `reset()` first, always, whatever `validateOnReturn` says: one that cannot be
+  cleaned is closed and the pool refilled. Only then, when `validateOnReturn` is `true`, is it
+  checked with `isAlive()`. A pool that is closed or draining closes the returned connection
+  instead, without cleaning it.
 
 ### Discard
 
@@ -135,7 +155,8 @@ new PoolConfig(
     idleCheckInterval: 30.0,            // seconds between idle-cleanup runs
     heartbeatInterval: 0.0,             // seconds between heartbeats (0.0 = off)
     validateOnBorrowAfterIdle: 5.0,     // isAlive() on borrow after N idle secs; 0.0 = always; <0 = off
-    validateOnReturn: true,             // isAlive() on release; discard dead instead of re-pooling
+    validateOnReturn: true,             // isAlive() on release, after the reset() every release runs
+    maxLifetime: 1800.0,                // seconds a connection lives before it is replaced (0.0 = never)
 );
 ```
 
@@ -145,6 +166,17 @@ Total connections to the backing service = workers x `maxConnections` (e.g. 4 x 
 
 When `maxIdleTime > 0.0`, a timer every `idleCheckInterval` seconds closes connections idle
 longer than `maxIdleTime`, never dropping below `minConnections`. Connections in use are untouched.
+
+### Lifetime
+
+A connection is replaced once it is `maxLifetime` seconds old (1800, half an hour, by default; `0.0`
+never). Its age counts from when it was opened. A connection that old is closed instead of put back
+when it is released, and closed by the idle check while it waits in the pool, even at
+`minConnections`; the pool opens a new one to keep its minimum. It is never retired while borrowed:
+the request holding it finishes with it. So a server's own limits (a load balancer's connection
+time, a failover to a new primary, memory a backend session keeps growing) never meet a connection
+kept for days. The idle check runs when `idleCheckInterval > 0.0` and either `maxIdleTime` or
+`maxLifetime` is set.
 
 ### Heartbeat
 
@@ -157,9 +189,10 @@ idle connections aggressively.
 - **On borrow** — when `validateOnBorrowAfterIdle >= 0.0` and a popped connection has been idle at
   least that many seconds, `isAlive()` is called before hand-off; a dead one is closed and the
   borrow loop tries again. `0.0` validates every borrow; a negative value disables it.
-- **On return** — when `validateOnReturn` is `true` (default), `release()` calls `isAlive()` and
-  discards (rather than re-pools) dead connections, so a connection poisoned mid-use cannot be
-  handed straight back out.
+- **On return** — when `validateOnReturn` is `true` (default), `release()` calls `isAlive()` after
+  cleaning the connection and discards (rather than re-pools) dead connections, so a connection
+  poisoned mid-use cannot be handed straight back out. Turning it off skips only this check: the
+  cleaning with `reset()` runs on every release regardless.
 
 ### Stats
 
@@ -218,6 +251,12 @@ return [
     'pool' => ['min' => 5, 'max' => 100],
 ];
 
+// config/pool.php: the defaults every pool starts from; a pool's own `pool` key overrides one
+return [
+    'validateOnReturn' => false,
+    'maxLifetime' => 1800,
+];
+
 // config/redis.php, several pools
 return [
     'pools' => [
@@ -269,11 +308,12 @@ graph TD
         direction TB
         CHAN["Coroutine Channel of PooledItem<br/><br/>Coroutine-safe bounded FIFO.<br/>pop() suspends only the caller,<br/>push() wakes the next waiter"]
         GROW["On-demand growth<br/><br/>reserve the slot before connect(),<br/>capped at maxConnections"]
+        CLEAN["Cleaning<br/><br/>reset() on every return,<br/>before any validation"]
         VALID["Validation<br/><br/>isAlive() on borrow-after-idle<br/>and on return"]
         TIMERS["Timers<br/><br/>idle cleanup + optional heartbeat"]
     end
 
-    CONN["ConnectorInterface<br/><br/>from phpdot/contracts:<br/>connect / isAlive / close"]
+    CONN["ConnectorInterface<br/><br/>from phpdot/contracts:<br/>connect / isAlive / reset / close"]
     CFG["PoolConfig<br/><br/>Config('pool') — sizing, timeouts,<br/>idle cleanup, heartbeat, validation"]
     STATS["PoolStats<br/><br/>Immutable monitoring snapshot"]
 
