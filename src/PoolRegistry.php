@@ -83,6 +83,18 @@ final class PoolRegistry
     }
 
     /**
+     * The coroutine that asks now, or null outside one, where each connection is dedicated and not pooled. A client
+     * that takes a connection for each command asks this: with dedicated ones it would open and close one every time,
+     * and with pooled ones it must know who holds one already.
+     */
+    public function coroutine(): int|null
+    {
+        $coroutine = Coroutine::getCid();
+
+        return $coroutine < 0 ? null : $coroutine;
+    }
+
+    /**
      * A connection from the named pool — borrowed inside a coroutine, dedicated
      * outside one.
      *
@@ -97,7 +109,7 @@ final class PoolRegistry
      */
     public function connection(string $name, string|ConnectorFactory $connector): object
     {
-        if (Coroutine::getCid() < 0) {
+        if ($this->coroutine() === null) {
             $instance = $this->connector($name, $connector);
             $connection = $instance->connect();
             $this->dedicated[$connection] = $instance;
