@@ -1,0 +1,174 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Who has every connection of a worker's pools, and who waits for one: the unit of work, since when, and what else it
+ * has or waits for in the other pools of the same worker.
+ *
+ * Kept while connections move, a few array writes each, and read only when a wait runs out: a pool that is empty
+ * says nothing of why, and two pools that wait for each other look, from either one, like load.
+ *
+ * @internal
+ *
+ * @author Omar Hamdan <omar@phpdot.com>
+ * @license MIT
+ */
+
+namespace PHPdot\Pool;
+
+use Closure;
+use Swoole\Coroutine;
+
+final class Holdings
+{
+    public const string HOLDS = 'holds';
+
+    public const string OPENS = 'opens';
+
+    public const string CHECKS = 'checks';
+
+    public const string CLEANS = 'cleans';
+
+    public const string WAITS = 'waits for';
+
+    /**
+     * @var array<int, array{pool: string, does: string, since: float, coroutine: int, work: string|null}>
+     */
+    private array $entries = [];
+
+    private int $last = 0;
+
+    /**
+     * @param Closure(): (string|null)|null $work Names the unit of work the current coroutine runs
+     */
+    public function __construct(
+        private readonly Closure|null $work = null,
+    ) {}
+
+    /**
+     * Note that the current coroutine does this with one connection of the pool, until end() is given what it returns.
+     */
+    public function begin(string $pool, string $does, float|null $since = null): int
+    {
+        $this->entries[++$this->last] = [
+            'pool' => $pool,
+            'does' => $does,
+            'since' => $since ?? microtime(true),
+            'coroutine' => Coroutine::getCid(),
+            'work' => $this->work === null ? null : ($this->work)(),
+        ];
+
+        return $this->last;
+    }
+
+    /**
+     * Note that the same connection is now in another state, from this moment on.
+     */
+    public function become(int $entry, string $does): void
+    {
+        if (isset($this->entries[$entry])) {
+            $this->entries[$entry]['does'] = $does;
+            $this->entries[$entry]['since'] = microtime(true);
+        }
+    }
+
+    public function end(int $entry): void
+    {
+        unset($this->entries[$entry]);
+    }
+
+    /**
+     * One line for each connection of the pool that is not idle: who has it, since when, what else that one has or
+     * waits for, and where it stands.
+     *
+     * @return list<string>
+     */
+    public function of(string $pool): array
+    {
+        $lines = [];
+
+        foreach ($this->entries as $entry => $held) {
+            if ($held['pool'] === $pool && $held['does'] !== self::WAITS) {
+                $lines[] = $this->line($entry);
+            }
+        }
+
+        return $lines;
+    }
+
+    /**
+     * One line for each that waits for the pool while it has a connection of another: what a wait of two pools for
+     * each other shows, and mere load does not.
+     *
+     * @return list<string>
+     */
+    public function waitingWhileHolding(string $pool): array
+    {
+        $lines = [];
+
+        foreach ($this->entries as $entry => $held) {
+            if ($held['pool'] === $pool && $held['does'] === self::WAITS && $this->others($entry) !== []) {
+                $lines[] = $this->line($entry);
+            }
+        }
+
+        return $lines;
+    }
+
+    private function line(int $entry): string
+    {
+        $held = $this->entries[$entry];
+        $clauses = [$this->clause($entry, 'it')];
+
+        foreach ($this->others($entry) as $other) {
+            $clauses[] = $this->clause($other, "'" . $this->entries[$other]['pool'] . "'");
+        }
+
+        return ($held['work'] ?? 'unnamed work') . ' (coroutine ' . $held['coroutine'] . ') ' . implode(', ', $clauses) . $this->stands($held['coroutine']);
+    }
+
+    private function clause(int $entry, string $what): string
+    {
+        return sprintf('%s %s (%.2fs)', $this->entries[$entry]['does'], $what, microtime(true) - $this->entries[$entry]['since']);
+    }
+
+    /**
+     * What else the same coroutine has or waits for.
+     *
+     * @return list<int>
+     */
+    private function others(int $entry): array
+    {
+        $coroutine = $this->entries[$entry]['coroutine'];
+
+        return $coroutine < 0 ? [] : array_values(array_filter(
+            array_keys($this->entries),
+            fn(int $other): bool => $other !== $entry && $this->entries[$other]['coroutine'] === $coroutine,
+        ));
+    }
+
+    /**
+     * The call the coroutine is stopped in, which names a wait that is for no pool at all: a query, a lock, a lost peer.
+     */
+    private function stands(int $coroutine): string
+    {
+        if ($coroutine < 0 || $coroutine === Coroutine::getCid() || !Coroutine::exists($coroutine)) {
+            return '';
+        }
+
+        $trace = Coroutine::getBackTrace($coroutine, DEBUG_BACKTRACE_IGNORE_ARGS, 1);
+        $frame = is_array($trace) ? ($trace[0] ?? null) : null;
+
+        if (!is_array($frame)) {
+            return '';
+        }
+
+        $class = is_string($frame['class'] ?? null) ? $frame['class'] . '::' : '';
+        $function = is_string($frame['function'] ?? null) ? $frame['function'] : '';
+        $file = is_string($frame['file'] ?? null) ? basename($frame['file']) : '';
+        $line = is_int($frame['line'] ?? null) ? $frame['line'] : 0;
+
+        return ", in {$class}{$function}" . ($file === '' ? '' : " at {$file}:{$line}");
+    }
+}

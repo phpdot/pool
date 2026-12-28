@@ -39,6 +39,11 @@ final class Pool
      */
     private array $borrowed = [];
 
+    /**
+     * @var array<int, int> spl_object_id => its entry in the holdings, for every connection that is not idle
+     */
+    private array $entries = [];
+
     private bool $closed = false;
 
     /**
@@ -74,10 +79,14 @@ final class Pool
      *
      * @param ConnectorInterface $connector
      * @param PoolConfig $config
+     * @param string $name What a wait that runs out calls this pool
+     * @param Holdings $holdings Shared by the pools of one worker, so that wait also says what its holders have in the others
      */
     public function __construct(
         private readonly ConnectorInterface $connector,
         private readonly PoolConfig $config = new PoolConfig(),
+        private readonly string $name = '',
+        private readonly Holdings $holdings = new Holdings(),
     ) {
         $this->channel = new Channel($config->maxConnections);
     }
@@ -108,6 +117,7 @@ final class Pool
              * take it too and push the pool past maxConnections.
              */
             $this->currentCount++;
+            $entry = $this->holdings->begin($this->name, Holdings::OPENS);
 
             try {
                 $connection = $this->connector->connect();
@@ -115,6 +125,8 @@ final class Pool
                 $this->createCount++;
             } catch (Throwable) {
                 $this->currentCount--;
+            } finally {
+                $this->holdings->end($entry);
             }
         }
 
@@ -160,25 +172,30 @@ final class Pool
             $item = $this->channel->pop(0.001);
 
             if ($item instanceof PooledItem) {
+                $entry = $this->holdings->begin($this->name, Holdings::CHECKS);
                 $live = $this->validateBorrowedItem($item);
 
                 if ($live !== null) {
-                    return $this->markBorrowed($live, $item->createdAt);
+                    return $this->markBorrowed($live, $item->createdAt, $entry);
                 }
+
+                $this->holdings->end($entry);
 
                 continue;
             }
 
             if ($this->currentCount < $this->config->maxConnections) {
                 $this->currentCount++;
+                $entry = $this->holdings->begin($this->name, Holdings::OPENS);
 
                 try {
                     $connection = $this->connector->connect();
                     $this->createCount++;
 
-                    return $this->markBorrowed($connection, microtime(true));
+                    return $this->markBorrowed($connection, microtime(true), $entry);
                 } catch (Throwable $e) {
                     $this->currentCount--;
+                    $this->holdings->end($entry);
 
                     throw $e;
                 }
@@ -189,14 +206,17 @@ final class Pool
                 break;
             }
 
-            $item = $this->channel->pop($remaining);
+            $item = $this->waited($remaining);
 
             if ($item instanceof PooledItem) {
+                $entry = $this->holdings->begin($this->name, Holdings::CHECKS);
                 $live = $this->validateBorrowedItem($item);
 
                 if ($live !== null) {
-                    return $this->markBorrowed($live, $item->createdAt);
+                    return $this->markBorrowed($live, $item->createdAt, $entry);
                 }
+
+                $this->holdings->end($entry);
 
                 continue;
             }
@@ -206,15 +226,37 @@ final class Pool
 
         $this->timeoutCount++;
 
-        throw new BorrowTimeoutException(
-            sprintf(
-                'No connection available within %.1fs (pool: %d/%d, waiting: %d)',
+        $entry = $this->holdings->begin($this->name, Holdings::WAITS, $deadline - $this->config->borrowTimeout);
+
+        try {
+            throw BorrowTimeoutException::after(
                 $this->config->borrowTimeout,
+                $this->name,
                 $this->currentCount,
                 $this->config->maxConnections,
                 $this->getWaitingCount(),
-            ),
-        );
+                $this->holdings->of($this->name),
+                $this->holdings->waitingWhileHolding($this->name),
+            );
+        } finally {
+            $this->holdings->end($entry);
+        }
+    }
+
+    /**
+     * Wait for a connection to come back, noted for as long as it lasts, so that another wait that runs out sees it.
+     *
+     * @return mixed What the channel gave
+     */
+    private function waited(float $seconds): mixed
+    {
+        $entry = $this->holdings->begin($this->name, Holdings::WAITS, microtime(true) - $this->config->borrowTimeout + $seconds);
+
+        try {
+            return $this->channel->pop($seconds);
+        } finally {
+            $this->holdings->end($entry);
+        }
     }
 
     /**
@@ -290,8 +332,23 @@ final class Pool
         }
 
         $createdAt = $this->borrowed[$id];
-        unset($this->borrowed[$id]);
+        $entry = $this->entries[$id];
+        unset($this->borrowed[$id], $this->entries[$id]);
         $this->releaseCount++;
+        $this->holdings->become($entry, Holdings::CLEANS);
+
+        try {
+            $this->takeBack($connection, $createdAt);
+        } finally {
+            $this->holdings->end($entry);
+        }
+    }
+
+    /**
+     * Put a returned connection among the idle ones, or close it when it is no longer fit for that.
+     */
+    private function takeBack(object $connection, float $createdAt): void
+    {
 
         if ($this->closed || $this->draining) {
             $this->closeConnection($connection);
@@ -391,7 +448,8 @@ final class Pool
             return;
         }
 
-        unset($this->borrowed[$id]);
+        $this->holdings->end($this->entries[$id]);
+        unset($this->borrowed[$id], $this->entries[$id]);
         $this->discardCount++;
         $this->closeConnection($connection);
     }
@@ -514,12 +572,15 @@ final class Pool
      * Mark a connection as borrowed and increment the borrow counter.
      *
      * @param object $connection
+     * @param int $entry The holdings entry it was opened or checked under, held from now on
      *
      * @return object
      */
-    private function markBorrowed(object $connection, float $createdAt): object
+    private function markBorrowed(object $connection, float $createdAt, int $entry): object
     {
         $this->borrowed[spl_object_id($connection)] = $createdAt;
+        $this->entries[spl_object_id($connection)] = $entry;
+        $this->holdings->become($entry, Holdings::HOLDS);
         $this->borrowCount++;
 
         return $connection;
@@ -661,10 +722,16 @@ final class Pool
                 break;
             }
 
-            if ($this->connector->isAlive($item->connection)) {
-                $keep[] = $item;
-            } else {
-                $this->closeConnection($item->connection);
+            $entry = $this->holdings->begin($this->name, Holdings::CHECKS);
+
+            try {
+                if ($this->connector->isAlive($item->connection)) {
+                    $keep[] = $item;
+                } else {
+                    $this->closeConnection($item->connection);
+                }
+            } finally {
+                $this->holdings->end($entry);
             }
         }
 
@@ -694,12 +761,16 @@ final class Pool
              */
             $this->currentCount++;
 
+            $entry = $this->holdings->begin($this->name, Holdings::OPENS);
+
             try {
                 $connection = $this->connector->connect();
             } catch (Throwable) {
                 $this->currentCount--;
 
                 break;
+            } finally {
+                $this->holdings->end($entry);
             }
 
             $now = microtime(true);

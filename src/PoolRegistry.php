@@ -27,6 +27,7 @@ namespace PHPdot\Pool;
 
 use PHPdot\Config\Configuration;
 use PHPdot\Container\Attribute\Singleton;
+use PHPdot\Contracts\Logs\CurrentWorkInterface;
 use PHPdot\Contracts\Pool\ConnectorInterface;
 use PHPdot\Pool\Exception\PoolException;
 use Psr\Container\ContainerInterface;
@@ -58,6 +59,11 @@ final class PoolRegistry
     private readonly SplObjectStorage $dedicated;
 
     /**
+     * Shared by every pool, so a wait that runs out in one tells what its holders have and wait for in the others.
+     */
+    private readonly Holdings $holdings;
+
+    /**
      * Set by drainAll(): the worker is exiting, so a pool built from now on starts drained.
      */
     private bool $draining = false;
@@ -73,6 +79,7 @@ final class PoolRegistry
         private readonly ContainerInterface $container,
     ) {
         $this->dedicated = new SplObjectStorage();
+        $this->holdings = new Holdings($this->currentWork(...));
     }
 
     /**
@@ -149,6 +156,8 @@ final class PoolRegistry
         $pool = $this->pools[$name] = new Pool(
             $this->connector($name, $connector),
             $this->poolConfig($this->stringKeys($poolSettings)),
+            $name,
+            $this->holdings,
         );
 
         if ($this->draining) {
@@ -188,6 +197,16 @@ final class PoolRegistry
         foreach ($this->pools as $pool) {
             $pool->drain();
         }
+    }
+
+    /**
+     * What the current coroutine runs, when the application traces its work.
+     */
+    private function currentWork(): string|null
+    {
+        $work = $this->container->has(CurrentWorkInterface::class) ? $this->container->get(CurrentWorkInterface::class) : null;
+
+        return $work instanceof CurrentWorkInterface ? $work->currentWork() : null;
     }
 
     /**

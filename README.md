@@ -132,6 +132,22 @@ try {
   checked with `isAlive()`. A pool that is closed or draining closes the returned connection
   instead, without cleaning it.
 
+When a wait runs out, the exception's message says why the pool was empty: the pool's name, the
+worker, and for every connection who has it, since when, what else that one holds or waits for in the
+worker's other pools, and the call it is stopped in. Two pools that wait for each other show there,
+where from either one they look like load:
+
+```text
+No connection available within 3.0s (pool 'database.main': 10/10, waiting: 3, worker 4127). Its
+connections: 1) socket live.as_of (coroutine 578) holds it (3.02s), waits for 'redis.default' (2.99s),
+in Swoole\Coroutine\Channel::pop at Pool.php:256; 2) ... Waiting for it while they hold another: 1) POST
+/members (coroutine 596) waits for it (3.02s), holds 'redis.default' (3.02s), ...
+```
+
+The registry names each pool and asks the container's `CurrentWorkInterface` (phpdot/logs binds it) for
+the request or message a coroutine runs. A `Pool` made by hand takes its name, and the `Holdings` it
+shares with others, as its third and fourth arguments.
+
 ### Discard
 
 Permanently close a connection that must not be reused (a broken one), freeing its slot.
