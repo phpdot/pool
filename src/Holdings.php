@@ -33,9 +33,30 @@ final class Holdings
     public const string WAITS = 'waits for';
 
     /**
+     * Seconds one picture of a pool answers for: waits that run out together tell the same one, taken at the first,
+     * since those after it would only see the others already letting go, and hundreds of them cost no more than one.
+     */
+    private const float SAME_MOMENT = 0.25;
+
+    /**
+     * How many that wait while holding another are named; past it only their number is said.
+     */
+    private const int WAITERS_NAMED = 20;
+
+    /**
      * @var array<int, array{pool: string, does: string, since: float, coroutine: int, work: string|null}>
      */
     private array $entries = [];
+
+    /**
+     * @var array<int, array<int, true>> The entries of each coroutine, so what else one has is found without the others
+     */
+    private array $byCoroutine = [];
+
+    /**
+     * @var array<string, array{at: float, holders: list<string>, waiters: list<string>}>
+     */
+    private array $pictures = [];
 
     private int $last = 0;
 
@@ -51,13 +72,15 @@ final class Holdings
      */
     public function begin(string $pool, string $does, float|null $since = null): int
     {
+        $coroutine = Coroutine::getCid();
         $this->entries[++$this->last] = [
             'pool' => $pool,
             'does' => $does,
             'since' => $since ?? microtime(true),
-            'coroutine' => Coroutine::getCid(),
+            'coroutine' => $coroutine,
             'work' => $this->work === null ? null : ($this->work)(),
         ];
+        $this->byCoroutine[$coroutine][$this->last] = true;
 
         return $this->last;
     }
@@ -75,7 +98,34 @@ final class Holdings
 
     public function end(int $entry): void
     {
-        unset($this->entries[$entry]);
+        if (!isset($this->entries[$entry])) {
+            return;
+        }
+
+        $coroutine = $this->entries[$entry]['coroutine'];
+        unset($this->entries[$entry], $this->byCoroutine[$coroutine][$entry]);
+
+        if ($this->byCoroutine[$coroutine] === []) {
+            unset($this->byCoroutine[$coroutine]);
+        }
+    }
+
+    /**
+     * Who has the pool's connections and who waits for one while holding another's, as it stood when the first of the
+     * waits that run out together did.
+     *
+     * @return array{holders: list<string>, waiters: list<string>}
+     */
+    public function picture(string $pool): array
+    {
+        $now = microtime(true);
+        $last = $this->pictures[$pool] ?? null;
+
+        if ($last === null || $now - $last['at'] >= self::SAME_MOMENT) {
+            $last = $this->pictures[$pool] = ['at' => $now, 'holders' => $this->of($pool), 'waiters' => $this->waitingWhileHolding($pool)];
+        }
+
+        return ['holders' => $last['holders'], 'waiters' => $last['waiters']];
     }
 
     /**
@@ -106,11 +156,22 @@ final class Holdings
     public function waitingWhileHolding(string $pool): array
     {
         $lines = [];
+        $more = 0;
 
         foreach ($this->entries as $entry => $held) {
-            if ($held['pool'] === $pool && $held['does'] === self::WAITS && $this->others($entry) !== []) {
-                $lines[] = $this->line($entry);
+            if ($held['pool'] !== $pool || $held['does'] !== self::WAITS || $this->others($entry) === []) {
+                continue;
             }
+
+            if (count($lines) < self::WAITERS_NAMED) {
+                $lines[] = $this->line($entry);
+            } else {
+                $more++;
+            }
+        }
+
+        if ($more > 0) {
+            $lines[] = "and {$more} more";
         }
 
         return $lines;
@@ -143,8 +204,8 @@ final class Holdings
         $coroutine = $this->entries[$entry]['coroutine'];
 
         return $coroutine < 0 ? [] : array_values(array_filter(
-            array_keys($this->entries),
-            fn(int $other): bool => $other !== $entry && $this->entries[$other]['coroutine'] === $coroutine,
+            array_keys($this->byCoroutine[$coroutine] ?? []),
+            static fn(int $other): bool => $other !== $entry,
         ));
     }
 

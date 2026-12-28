@@ -229,14 +229,16 @@ final class Pool
         $entry = $this->holdings->begin($this->name, Holdings::WAITS, $deadline - $this->config->borrowTimeout);
 
         try {
+            $picture = $this->holdings->picture($this->name);
+
             throw BorrowTimeoutException::after(
                 $this->config->borrowTimeout,
                 $this->name,
                 $this->currentCount,
                 $this->config->maxConnections,
                 $this->getWaitingCount(),
-                $this->holdings->of($this->name),
-                $this->holdings->waitingWhileHolding($this->name),
+                $picture['holders'],
+                $picture['waiters'],
             );
         } finally {
             $this->holdings->end($entry);

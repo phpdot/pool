@@ -85,6 +85,44 @@ final class PoolWaitToldTest extends TestCase
         self::assertStringNotContainsString('GET /chat ', $said[0]);
     }
 
+    /**
+     * The first that runs out sees who holds what; those right after it tell the same, and a crowd is counted, not listed.
+     */
+    #[Test]
+    public function aCrowdThatRunsOutTogetherTellsOnePictureAndNamesOnlySome(): void
+    {
+        $said = [];
+        $started = 0.0;
+
+        \Co\run(function () use (&$said, &$started): void {
+            $holdings = $this->holdings();
+            $database = $this->pool('database.main', $holdings, 0.3);
+            $others = new Pool(new FakeConnector(), new PoolConfig(minConnections: 0, maxConnections: 1000, idleCheckInterval: 0.0), 'redis.default', $holdings);
+
+            $this->work('GET /drive', static function () use ($database): void {
+                $held = $database->borrow();
+                Coroutine::sleep(1.0);
+                $database->release($held);
+            });
+
+            foreach (range(1, 600) as $ignored) {
+                $this->work('POST /crowd', static function () use ($database, $others, &$said): void {
+                    $held = $others->borrow();
+                    self::ask($database, $said);
+                    $others->release($held);
+                });
+            }
+
+            $started = microtime(true);
+        });
+
+        self::assertCount(600, $said);
+        self::assertLessThan(1.6, microtime(true) - $started, 'telling it holds the worker for no time worth naming');
+        self::assertSame(20, substr_count($said[0], 'POST /crowd'));
+        self::assertMatchesRegularExpression('/; 21\) and \d+ more\.$/', $said[0]);
+        self::assertStringContainsString('1) GET /drive (coroutine', $said[599]);
+    }
+
     #[Test]
     public function aConnectionStillBeingOpenedOrCleanedIsToldAsThat(): void
     {
