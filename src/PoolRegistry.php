@@ -28,6 +28,7 @@ namespace PHPdot\Pool;
 use PHPdot\Config\Configuration;
 use PHPdot\Container\Attribute\Singleton;
 use PHPdot\Contracts\Logs\CurrentWorkInterface;
+use PHPdot\Contracts\Logs\TracerInterface;
 use PHPdot\Contracts\Pool\ConnectorInterface;
 use PHPdot\Pool\Exception\PoolException;
 use Psr\Container\ContainerInterface;
@@ -44,6 +45,11 @@ final class PoolRegistry
      * @var array<string, Pool>
      */
     private array $pools = [];
+
+    /**
+     * @var array<string, int> The most connections each built pool may have
+     */
+    private array $most = [];
 
     /**
      * @var array<string, ConnectorInterface>
@@ -67,6 +73,13 @@ final class PoolRegistry
      * Set by drainAll(): the worker is exiting, so a pool built from now on starts drained.
      */
     private bool $draining = false;
+
+    /**
+     * The server and worker the pools are in, for what is told of them; empty outside a server.
+     *
+     * @var array{node?: string, worker?: int}
+     */
+    private array $place = [];
 
     /**
      * Wire the registry to the application's configuration and container.
@@ -165,11 +178,14 @@ final class PoolRegistry
         $sizing = $block['pool'] ?? [];
         $poolSettings = is_array($sizing) ? $sizing : [];
 
+        $config = $this->poolConfig($this->stringKeys($poolSettings));
+        $this->most[$name] = $config->maxConnections;
         $pool = $this->pools[$name] = new Pool(
             $this->connector($name, $connector),
-            $this->poolConfig($this->stringKeys($poolSettings)),
+            $config,
             $name,
             $this->holdings,
+            $this->tell(...),
         );
 
         if ($this->draining) {
@@ -177,6 +193,40 @@ final class PoolRegistry
         }
 
         return $pool;
+    }
+
+    /**
+     * Say which worker of which server the pools are in.
+     */
+    public function standsIn(string $node, int $worker): void
+    {
+        $this->place = ['node' => $node, 'worker' => $worker];
+    }
+
+    /**
+     * What each built pool carries now, and the longest anybody waited for it since this was last asked. One reader
+     * only: asking begins the next stretch.
+     *
+     * @return array<string, array{in_use: int, idle: int, waiting: int, longest_wait: float, open: int, max: int, timeouts: int}>
+     */
+    public function numbers(): array
+    {
+        $numbers = [];
+
+        foreach ($this->pools as $name => $pool) {
+            $stats = $pool->stats();
+            $numbers[$name] = [
+                'in_use' => $stats->active,
+                'idle' => $stats->idle,
+                'waiting' => $stats->waitingCount,
+                'longest_wait' => round($pool->takeLongestWait(), 4),
+                'open' => $stats->total,
+                'max' => $this->most[$name],
+                'timeouts' => $stats->timeoutCount,
+            ];
+        }
+
+        return $numbers;
     }
 
     /**
@@ -209,6 +259,32 @@ final class PoolRegistry
         foreach ($this->pools as $pool) {
             $pool->drain();
         }
+    }
+
+    /**
+     * Write that connections of a pool were waited for too long, when the application traces its work.
+     */
+    private function tell(LongWait $wait): void
+    {
+        $tracer = $this->container->has(TracerInterface::class) ? $this->container->get(TracerInterface::class) : null;
+
+        if (!$tracer instanceof TracerInterface) {
+            return;
+        }
+
+        $tracer->channel('pool')->warning('pool.waited_long', [
+            'pool' => $wait->pool,
+            ...$this->place,
+            'pid' => (int) getmypid(),
+            'at' => $wait->at,
+            'waited' => round($wait->waited, 3),
+            'crossed' => $wait->crossed,
+            'waiting' => $wait->waiting,
+            'open' => $wait->total,
+            'max' => $wait->max,
+            'holders' => $wait->holders,
+            'waiters' => $wait->waiters,
+        ]);
     }
 
     /**
@@ -357,6 +433,7 @@ final class PoolRegistry
             validateOnBorrowAfterIdle: $this->float($pool, 'validateOnBorrowAfterIdle', 5.0),
             validateOnReturn: is_bool($pool['validateOnReturn'] ?? null) ? $pool['validateOnReturn'] : true,
             maxLifetime: $this->float($pool, 'maxLifetime', 1800.0),
+            warnAfter: $this->float($pool, 'warnAfter', 0.25),
         );
     }
 

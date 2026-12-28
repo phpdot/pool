@@ -14,6 +14,7 @@ return, and prevents leaks and cross-coroutine sharing — created in `onWorkerS
   - [Define a Connector](#define-a-connector)
   - [Create and Initialize](#create-and-initialize)
   - [Borrow and Release](#borrow-and-release)
+  - [Long waits](#long-waits)
   - [Discard](#discard)
   - [Configuration](#configuration)
   - [Idle Cleanup](#idle-cleanup)
@@ -148,6 +149,20 @@ The registry names each pool and asks the container's `CurrentWorkInterface` (ph
 the request or message a coroutine runs. A `Pool` made by hand takes its name, and the `Holdings` it
 shares with others, as its third and fourth arguments.
 
+### Long waits
+
+Whoever has waited `warnAfter` seconds (0.25 by default, `0.0` never) is told of while the wait still lasts: who holds
+every connection at that moment, since when and where each stands. After the wait, the holders would be others.
+
+A pool of the registry writes it through the container's tracer as `pool.waited_long`, on the channel `pool`, with the
+pool, the server and worker, how many wait, and the picture. A pool made by hand takes a closure as its fifth
+argument and gives it a `LongWait`.
+
+One picture a second at most for each pool and worker; `crossed` says how many passed the line within that second. The
+line is written when that second is over, and `at` says when its picture was taken. The wait itself is never
+interrupted: a timer beside it takes the picture, so nobody loses their place in the line. A wait that is short writes
+nothing and costs that one timer.
+
 ### Discard
 
 Permanently close a connection that must not be reused (a broken one), freeing its slot.
@@ -173,6 +188,7 @@ new PoolConfig(
     validateOnBorrowAfterIdle: 5.0,     // isAlive() on borrow after N idle secs; 0.0 = always; <0 = off
     validateOnReturn: true,             // isAlive() on release, after the reset() every release runs
     maxLifetime: 1800.0,                // seconds a connection lives before it is replaced (0.0 = never)
+    warnAfter: 0.25,                    // seconds a wait lasts before it is told (0.0 = never)
 );
 ```
 
@@ -220,6 +236,9 @@ $s->active; $s->idle; $s->total;                     // live counts
 $s->borrowCount; $s->releaseCount; $s->discardCount; // lifetime counters
 $s->createCount; $s->closeCount; $s->timeoutCount; $s->waitingCount;
 ```
+
+`takeLongestWait()` gives the longest anybody waited since it was last asked, and `PoolRegistry::numbers()` the
+numbers of every pool by name. `Bridge\PoolStart` gives them to the server's round of numbers.
 
 ### Shutdown and Draining
 

@@ -38,6 +38,8 @@ final readonly class PoolConfig
      *                           is released or found idle past it, never while borrowed, and replaced. A server, a
      *                           proxy or a firewall drops long-lived connections on its own clock; retiring them first
      *                           keeps that drop from reaching a borrower. 0.0 = never. Default: 1800.0.
+     * @param float $warnAfter Seconds somebody may wait for a connection before a warning says who holds them all,
+     *                         while the wait still lasts. 0.0 = never. Default: 0.25.
      */
     public function __construct(
         public int $minConnections = 2,
@@ -49,6 +51,7 @@ final readonly class PoolConfig
         public float $validateOnBorrowAfterIdle = 5.0,
         public bool $validateOnReturn = true,
         public float $maxLifetime = 1800.0,
+        public float $warnAfter = 0.25,
     ) {
         if ($minConnections > $maxConnections) {
             throw new PoolException(
@@ -58,6 +61,10 @@ final readonly class PoolConfig
 
         if ($maxLifetime < 0.0) {
             throw new PoolException("Pool configuration: maxLifetime ({$maxLifetime}) cannot be negative");
+        }
+
+        if ($warnAfter < 0.0) {
+            throw new PoolException("Pool configuration: warnAfter ({$warnAfter}) cannot be negative");
         }
     }
 }

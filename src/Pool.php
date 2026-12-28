@@ -17,6 +17,7 @@ declare(strict_types=1);
 
 namespace PHPdot\Pool;
 
+use Closure;
 use PHPdot\Contracts\Pool\ConnectorInterface;
 use PHPdot\Pool\Exception\BorrowTimeoutException;
 use PHPdot\Pool\Exception\PoolClosedException;
@@ -74,6 +75,8 @@ final class Pool
 
     private int $timeoutCount = 0;
 
+    private readonly WaitWatch $watch;
+
     /**
      * Create a pool bound to a connector and its configuration.
      *
@@ -81,14 +84,17 @@ final class Pool
      * @param PoolConfig $config
      * @param string $name What a wait that runs out calls this pool
      * @param Holdings $holdings Shared by the pools of one worker, so that wait also says what its holders have in the others
+     * @param (Closure(LongWait): mixed)|null $tell Hears of waits longer than `warnAfter`, once a second at most
      */
     public function __construct(
         private readonly ConnectorInterface $connector,
         private readonly PoolConfig $config = new PoolConfig(),
         private readonly string $name = '',
         private readonly Holdings $holdings = new Holdings(),
+        Closure|null $tell = null,
     ) {
         $this->channel = new Channel($config->maxConnections);
+        $this->watch = new WaitWatch($config->warnAfter, $this->picture(...), $tell);
     }
 
     /**
@@ -166,7 +172,26 @@ final class Pool
             $this->init();
         }
 
-        $deadline = microtime(true) + $this->config->borrowTimeout;
+        $wait = null;
+
+        try {
+            return $this->taken($wait);
+        } finally {
+            if ($wait !== null) {
+                $this->watch->end($wait);
+            }
+        }
+    }
+
+    /**
+     * @param int|null $wait The watch's name of the wait, set when this has to wait at all
+     *
+     * @throws BorrowTimeoutException If no connection available within borrowTimeout
+     */
+    private function taken(int|null &$wait): object
+    {
+        $began = microtime(true);
+        $deadline = $began + $this->config->borrowTimeout;
 
         while (true) {
             $item = $this->channel->pop(0.001);
@@ -206,6 +231,7 @@ final class Pool
                 break;
             }
 
+            $wait ??= $this->watch->begin($began);
             $item = $this->waited($remaining);
 
             if ($item instanceof PooledItem) {
@@ -259,6 +285,24 @@ final class Pool
         } finally {
             $this->holdings->end($entry);
         }
+    }
+
+    /**
+     * What stands in the pool now, for one that has waited too long.
+     */
+    private function picture(float $waited): LongWait
+    {
+        return new LongWait(
+            pool: $this->name,
+            at: microtime(true),
+            waited: $waited,
+            crossed: 1,
+            waiting: $this->getWaitingCount(),
+            total: $this->currentCount,
+            max: $this->config->maxConnections,
+            holders: $this->holdings->of($this->name),
+            waiters: $this->holdings->waitingWhileHolding($this->name),
+        );
     }
 
     /**
@@ -478,6 +522,15 @@ final class Pool
     }
 
     /**
+     * The longest anybody waited for a connection since this was last asked, whoever still waits among them. One
+     * reader only: asking begins the next stretch.
+     */
+    public function takeLongestWait(): float
+    {
+        return $this->watch->takeLongest();
+    }
+
+    /**
      * Shut down the pool. Stops timers and closes all idle connections.
      * Borrowed connections will be closed when released/discarded.
      *
@@ -643,6 +696,8 @@ final class Pool
      */
     private function stopTimers(): void
     {
+        $this->watch->stop();
+
         if ($this->idleTimerId !== null) {
             Timer::clear($this->idleTimerId);
             $this->idleTimerId = null;
