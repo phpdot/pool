@@ -33,8 +33,8 @@ return, and prevents leaks and cross-coroutine sharing — created in `onWorkerS
 |---|---|
 | PHP | `>= 8.5` |
 | `ext-swoole` | `>= 6.2` |
-| `phpdot/config` | `^0.8` |
-| `phpdot/contracts` | `^0.8` |
+| `phpdot/config` | `^0.9` |
+| `phpdot/contracts` | `^0.9` |
 | `psr/container` | `^2.0` |
 
 ## Installation
